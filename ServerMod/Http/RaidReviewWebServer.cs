@@ -311,6 +311,12 @@ public class RaidReviewWebServer
             await context.Response.Body.WriteAsync(_cachedQuestNamesJson);
         });
 
+        // Replay display settings from config.json (enableInterpolation defaults to true).
+        app.MapGet("/api/settings", async context =>
+        {
+            await context.Response.WriteAsJsonAsync(new { enableInterpolation = _config.EnableInterpolation });
+        });
+
         // Serve SPT locale data for item/weapon name resolution
         app.MapGet("/api/intl", async context =>
         {

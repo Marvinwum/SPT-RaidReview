@@ -11,15 +11,17 @@ import "./RaidMap.css";
 export async function loader(loaderData: LoaderFunctionArgs) {
   const positions = await api.getRaidPositionalData(loaderData.params.raidId as string) || [];
   const intl = await api.getIntl();
+  const settings = await api.getSettings();
   const intl_dir : Record<string, string> = {...intl, ...cyr_to_en};
-  return { positions, raidId : loaderData.params.raidId, intl_dir };
+  return { positions, raidId : loaderData.params.raidId, intl_dir, settings };
 }
 
 export default function MapView() {
-  const { positions, raidId, intl_dir } = useLoaderData() as {
+  const { positions, raidId, intl_dir, settings } = useLoaderData() as {
     positions: TrackingPositionalData[][];
     raidId: string,
-    intl_dir: Record<string, string>
+    intl_dir: Record<string, string>,
+    settings?: { enableInterpolation: boolean }
   };
 
   const { raid } = useOutletContext() as {
@@ -27,6 +29,7 @@ export default function MapView() {
   };
 
   return <>
-    <MapComponent raidData={raid} raidId={raidId} positions={positions} intl_dir={intl_dir} />
+    <MapComponent raidData={raid} raidId={raidId} positions={positions} intl_dir={intl_dir}
+      enableInterpolation={settings?.enableInterpolation !== false} />
   </>;
 }

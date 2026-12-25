@@ -63,6 +63,41 @@ export function positionAt<T extends { time: unknown }>(samples: T[] | undefined
     return samples[lo - 1]
 }
 
+// Glide between the two samples bracketing `time` instead of snapping to the
+// earlier one. Position and facing are interpolated; every other field stays
+// from the earlier sample, so health, decisions and ghost state stay stepped.
+// Gaps longer than maxGapMs (spawn, capture hiccup) just step.
+export function positionAtInterpolated<T extends { time: unknown; x?: unknown; y?: unknown; z?: unknown; bodyYaw?: number | null }>(samples: T[] | undefined, time: number, maxGapMs = 1000): T | undefined {
+    if (!samples || samples.length === 0) return undefined
+    let lo = 0, hi = samples.length
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        if (Number(samples[mid].time) <= time) lo = mid + 1
+        else hi = mid
+    }
+    const prev = samples[lo - 1]
+    if (!prev) return undefined
+    const next = samples[lo]
+    if (!next) return prev
+    const prevTime = Number(prev.time)
+    const nextTime = Number(next.time)
+    if (!Number.isFinite(prevTime) || !Number.isFinite(nextTime) || nextTime <= prevTime || time <= prevTime) return prev
+    const gap = nextTime - prevTime
+    if (gap > maxGapMs) return prev
+    const alpha = Math.min(1, Math.max(0, (time - prevTime) / gap))
+    const lerp = (a: unknown, b: unknown) => {
+        const na = Number(a), nb = Number(b)
+        return Number.isFinite(na) && Number.isFinite(nb) ? na + (nb - na) * alpha : na
+    }
+    let bodyYaw = prev.bodyYaw ?? null
+    if (typeof prev.bodyYaw === 'number' && typeof next.bodyYaw === 'number'
+        && Number.isFinite(prev.bodyYaw) && Number.isFinite(next.bodyYaw)) {
+        const delta = ((next.bodyYaw - prev.bodyYaw + 540) % 360) - 180
+        bodyYaw = prev.bodyYaw + delta * alpha
+    }
+    return { ...prev, x: lerp(prev.x, next.x), y: lerp(prev.y, next.y), z: lerp(prev.z, next.z), bodyYaw } as T
+}
+
 export const objectivePoint = (o: any): FloorPoint => ({ x: o.objectiveX, y: o.objectiveY, z: o.objectiveZ })
 
 // Match the existing all-floor heatmap's unique-point weighting.

@@ -21,7 +21,7 @@ import { GhostHearingOverlay } from './GhostHearingOverlay';
 import { playerEndTimes } from '../helpers/playerPresence';
 import { isGasDeath, deathIcon as deathIconUrl, legacyGasKills } from '../helpers/deathEvents';
 import { bodyOrientationAngle, updateBodyOrientation } from '../helpers/bodyOrientation';
-import { createFloorFilter, hasFloors, floorSegments, positionAt, objectivePoint, mainPoint, floorHeatmap } from '../helpers/floorFilter';
+import { createFloorFilter, hasFloors, floorSegments, positionAt, positionAtInterpolated, objectivePoint, mainPoint, floorHeatmap } from '../helpers/floorFilter';
 
 import { getParticipantMarkerHtml, createPlayerColorResolver, getParticipantKind, getLegendIcon, buildPmcIndexMap, getFactionRole, resolveBotType, isRaiderHunter } from '../helpers/players'
 import { participantMarkerHtml } from '../helpers/participantMarkers'
@@ -313,7 +313,7 @@ function calculateProportionalRadius(mapBounds, zoomLevel) {
 }
   
 
-export default function MapComponent({ raidData, raidId, positions, intl_dir }) {
+export default function MapComponent({ raidData, raidId, positions, intl_dir, enableInterpolation = true }) {
     const presenceEnds = useMemo(() => playerEndTimes(positions, raidData?.player_status, raidData?.kills),
         [positions, raidData?.player_status, raidData?.kills])
     const navigate = useNavigate()
@@ -349,6 +349,9 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
     const [timeCurrentIndex, setTimeCurrentIndex] = useState(0)
     const [timeStartLimit, setTimeStartLimit] = useState(0)
     const [timeEndLimit, setTimeEndLimit] = useState(0)
+    // Fractional playhead for interpolated marker display only; timeEndLimit
+    // stays snapped to the latest recorded sample for everything else.
+    const [displayTime, setDisplayTime] = useState(0)
     const [dropOffIndex, setDropOffIndex] = useState(200)
     const [sliderTimes, setSliderTimes] = useState([])
     const [hideSettings, setHideSettings] = useState(true)
@@ -361,6 +364,8 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
         setPlayerColor(color.toUpperCase())
     }
     const [hideEvents, setHideEvents] = useState(false)
+    const [killFeedVisible, setKillFeedVisible] = useState(() => localStorage.getItem('rr_killFeedVisible') !== 'false')
+    const [killFeedBackground, setKillFeedBackground] = useState(() => localStorage.getItem('rr_killFeedBackground') !== 'false')
     const [hideBallistics, setHideBallistics] = useState(false)
     const [hideNerdStats, setHideNerdStats] = useState(true)
     const [preserveHistory, setPreserveHistory] = useState(false)
@@ -503,6 +508,13 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
     // playback frames instead of being torn down + rebuilt every tick. Fixes the
     // tooltip flicker + name jitter reported in issue #24.
     const playerMarkersRef = useRef<Map<string, L.Marker>>(new Map())
+    // Mirrors followPlayer for the map creation effect (which binds once and
+    // does not depend on followPlayer), so a user drag can release follow.
+    const followPlayerRef = useRef<string | null>(null)
+    useEffect(() => { followPlayerRef.current = followPlayer }, [followPlayer])
+    // Movement trails keyed by playerId, so the interpolated display effect
+    // can extend the trail end to the (fractional) marker position.
+    const movementLineRef = useRef<Map<string, L.Polyline>>(new Map())
     // Objective dashed-lines keyed by playerId, so the per-frame loop can keep each line's bot-end on the live
     // marker (the objective layer only rebuilds on coarse deps, so otherwise the line lags a fast-moving bot).
     const objectiveLineRef = useRef<Map<string, L.Polyline>>(new Map())
@@ -578,6 +590,8 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
     const floorActive = floorOnly && floorAvailable
     const onFloor = useMemo(() => createFloorFilter(mapData, selectedLayer, floorOnly), [mapData, selectedLayer, floorOnly])
     useEffect(() => { localStorage.setItem('rr_floorOnly', String(floorOnly)) }, [floorOnly])
+    useEffect(() => { localStorage.setItem('rr_killFeedVisible', String(killFeedVisible)) }, [killFeedVisible])
+    useEffect(() => { localStorage.setItem('rr_killFeedBackground', String(killFeedBackground)) }, [killFeedBackground])
     useEffect(() => { localStorage.setItem('rr_showOrientation', String(showOrientation)) }, [showOrientation])
     useEffect(() => {
         if (selectedLayer && !mapData?.layers?.some(layer => layer.name === selectedLayer)) setSelectedLayer('')
@@ -780,6 +794,14 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
             zoomSnap: 0.1,
             scrollWheelZoom: true,
             wheelPxPerZoomLevel: 120,
+            // No CSS zoom animation: during one, Leaflet sets this._zoom to
+            // the target immediately and scales the whole pane with a CSS
+            // transform. Any re-projection in that window (the position
+            // renderer rebuilds trails on every sample change while playing)
+            // uses the new zoom against the still-scaling old pane, so lines
+            // shift one way then snap back. Instant zoom keeps every
+            // projection consistent.
+            zoomAnimation: false,
             crs: getCRS(mapData),
             attributionControl: false,
             id: mapData.id,
@@ -803,11 +825,23 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
 
         map.on('zoom', () => {
             mapViewRef.current.zoom = map.getZoom()
+        })
+        // Zoom is instant (zoomAnimation: false), so projections are always
+        // consistent — this only refreshes icon sizes after a zoom settles.
+        // (proportionalScale is not a position-renderer dep, so zoom does
+        // not rebuild the markers.)
+        map.on('zoomend', () => {
             updateProportionalScale()
         })
 
         map.on('move', () => {
             mapViewRef.current.center = map.getCenter()
+        })
+        // A user drag (not a follow pan) releases follow instead of being
+        // snapped back next tick. dragstart/dragend only fire for actual
+        // drags, so panTo and wheel zooms leave follow alone.
+        map.on('dragstart', () => {
+            if (followPlayerRef.current) setFollowPlayer(null)
         })
 
         const bounds = getBounds(mapData.bounds)
@@ -1036,6 +1070,7 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
                 pl._rr_playerId = playerId
                 pl._rr_isDead = !!isPlayerDead
                 pl._rr_normalOpacity = preserveHistory ? 0.8 : isPlayerDead ? 0 : 0.8
+                movementLineRef.current.set(playerId, pl)
 
                 if (!isPlayerDead && !isPlayerGone && currentSample && onFloor(currentSample)) {
                     // Get latest behavior decision + health from position data (skip BTR)
@@ -1181,6 +1216,7 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
                         marker._rr_isDead = false
                         marker._rr_normalOpacity = currentGhost ? GHOST_MARKER_OPACITY : 1
                     }
+                    (marker as any)._rr_pickedColor = pickedColor
                     marker.getElement()?.classList.toggle('rr-ghost', currentGhost)
                     marker.getElement()?.classList.toggle('rr-comet-selected', cometSelected === playerId)
                     marker.getElement()?.classList.toggle('rr-comet-squad-member', !!cometMapRoleLabels[playerId] && cometSelected !== playerId)
@@ -1195,14 +1231,14 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
                         const ll = objLine.getLatLngs() as L.LatLng[]
                         if (ll.length >= 2) objLine.setLatLngs([endOfLine, ll[1]] as L.LatLngExpression[])
                     }
-                    if (followPlayer === playerId) {
+                    // While playing, follow is handled by the interpolated display
+                    // effect (24 Hz, fractional playhead). While paused this
+                    // renderer is the only one that re-runs on scrub, so pan here.
+                    if (!playing && followPlayer === playerId) {
                         if (!followPlayerZoomed) {
                             MAP.setZoom(3)
                             setFollowPlayerZoomed(true)
                         }
-                        // Snap (no pan animation): the bare `4` here used to take
-                        // Leaflet's animated branch, restarting a 0.25s tween every
-                        // frame and producing the ~1px name jitter from issue #24.
                         MAP.panTo(endOfLine, { animate: false })
                     }
                 }
@@ -1224,6 +1260,7 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
             if (!renderedPlayerIds.has(pid)) {
                 try { marker.remove() } catch (e) { /* layer/map already gone */ }
                 playerMarkersRef.current.delete(pid)
+                movementLineRef.current.delete(pid)
             }
         }
 
@@ -1238,6 +1275,61 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
             setTimeCurrentIndex(times.length - 1)
         }
     }, [mapIsReady, mapViewRef, timeEndLimit, timeStartLimit, timeCurrentIndex, MAP, preserveHistory, events, hideEvents, hidePlayers, followPlayer, pmcIndexMap, getPlayerColor, showBehavior, showOrientation, presenceEnds, onFloor, cometRecords, cometNames, cometSelected, cometMapRoleLabels])
+
+    // Interpolated display: move persistent markers (and their trail/objective
+    // line ends) between recorded samples during playback. The snapped
+    // timeEndLimit still drives health, decisions, events and trails, while
+    // displayTime (fractional) only moves the dot and facing arrow.
+    useEffect(() => {
+        if (!playing || !mapIsReady || !MAP || MAP !== mapRef.current) return
+        // Without interpolation the markers already sit on the snapped sample
+        // (updated by the position renderer), so only the follow pan runs here.
+        if (enableInterpolation) for (const [playerId, marker] of playerMarkersRef.current) {
+            const interpolated = positionAtInterpolated(positions[playerId], displayTime)
+            if (!interpolated) continue
+            const latlng: [number, number] = [Number(interpolated.z), Number(interpolated.x)]
+            if (!Number.isFinite(latlng[0]) || !Number.isFinite(latlng[1]) || !onFloor(interpolated)) continue
+            marker.setLatLng(latlng as any)
+            if (showOrientation) {
+                const orientation = bodyOrientationAngle(interpolated as any, (x, z) => MAP.project(L.latLng(z, x), MAP.getZoom()))
+                updateBodyOrientation(marker.getElement(), orientation, (marker as any)._rr_pickedColor ?? '#9a8866', 1)
+            }
+            const movementLine = movementLineRef.current.get(playerId)
+            if (movementLine) {
+                // Trails are built from floorSegments(), so getLatLngs() returns
+                // nested segment arrays [[LatLng, ...], ...], not a flat list.
+                // Flatten, then append the interpolated point to the last segment.
+                const raw = movementLine.getLatLngs() as any[]
+                const segments: any[][] = Array.isArray(raw[0]) ? raw : [raw]
+                const lastSegment = segments[segments.length - 1]
+                const isPoint = (p: any, z: number, x: number) => (p?.lat === z && p?.lng === x) || (p?.[0] === z && p?.[1] === x)
+                const prevSample = positionAt(positions[playerId], displayTime)
+                const onPrevSample = prevSample && isPoint(latlng as any, Number(prevSample.z), Number(prevSample.x))
+                if (lastSegment?.length > 0 && !onPrevSample && !isPoint(lastSegment[lastSegment.length - 1], latlng[0], latlng[1])) {
+                    movementLine.setLatLngs([...segments.slice(0, -1), [...lastSegment, latlng]])
+                }
+            }
+            for (const line of [objectiveLineRef.current.get(playerId), questLineRef.current.get(playerId)]) {
+                if (!line) continue
+                const ll = line.getLatLngs() as L.LatLng[]
+                if (ll.length >= 2) line.setLatLngs([latlng as any, ll[1]] as L.LatLngExpression[])
+            }
+        }
+        // Follow the focused player at the same 24 Hz cadence, on the
+        // interpolated position (or the snapped sample when interpolation is
+        // off). Snap (no pan animation): an animated pan would restart its
+        // tween every tick and jitter the view (issue #24).
+        if (followPlayer && !hidePlayers) {
+            const marker = playerMarkersRef.current.get(followPlayer)
+            if (marker) {
+                if (!followPlayerZoomed) {
+                    MAP.setZoom(3)
+                    setFollowPlayerZoomed(true)
+                }
+                MAP.panTo(marker.getLatLng(), { animate: false })
+            }
+        }
+    }, [displayTime, playing, enableInterpolation, positions, MAP, mapIsReady, showOrientation, onFloor, followPlayer, followPlayerZoomed, hidePlayers])
 
     // Focus overlay: adjusts layer opacity + kill visualization without full re-render
     useEffect(() => {
@@ -1443,6 +1535,7 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
                 try { marker.remove() } catch (e) { /* map already gone */ }
             })
             playerMarkersRef.current.clear()
+            movementLineRef.current.clear()
             focusTooltipRef.current = null
             // Force the gated focus kill-viz to rebuild on the next (new) map.
             killVizSigRef.current = null
@@ -1553,6 +1646,7 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
     useEffect(() => {
         if (hideBallistics) return;
         if (!mapIsReady || !MAP || MAP !== mapRef.current) return;
+        if (!Array.isArray(raidData.ballistic)) return;
 
         const ballisticsLayers = new Map();
         const transientLayers: L.Layer[] = []
@@ -1722,48 +1816,80 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
         return () => { transientLayers.forEach(layer => MAP.removeLayer(layer)) }
     }, [timeCurrentIndex, hideBallistics, MAP, mapIsReady, onFloor]);
 
+
+    // Playhead in raid milliseconds, kept as a fractional accumulator.
+    // setTimeEndLimit only ever shows the latest recorded sample <= the
+    // playhead, so the leftover fraction must be carried between ticks —
+    // otherwise speeds whose per-tick advance is under one sample (~200 ms)
+    // never reach the next sample and playback appears frozen.
+    const playheadRef = useRef<number | null>(null)
+    useEffect(() => {
+        // Re-sync whenever the snapped time moves outside the interval's own
+        // advance (scrub/click while playing, or pause). The interval only ever
+        // moves timeEndLimit forward to the next sample, so a backward jump or a
+        // jump past the playhead means the user scrubbed — adopt it as the new
+        // playhead instead of letting the next tick overwrite it.
+        if (playheadRef.current === null || !playing) {
+            playheadRef.current = Number(timeEndLimit) || 0
+        } else if (Number(timeEndLimit) < playheadRef.current - 1 || Number(timeEndLimit) > playheadRef.current + 1) {
+            playheadRef.current = Number(timeEndLimit) || 0
+        }
+        if (!playing) setDisplayTime(Number(timeEndLimit) || 0)
+    }, [timeEndLimit, playing])
+
     // Slider Updater
     useEffect(() => {
         if (!playing || sliderTimes.length === 0) {
             return
         }
 
-        // Frame-skip at high speeds. Keep a fixed ~24fps render cadence and advance
-        // `playbackSpeed` frames per tick, instead of shrinking the interval to
-        // 1000/(24*speed) — at 16x that asked for a 2.6ms interval the browser can't
-        // sustain (each tick is a full re-render), so the real speed capped at
-        // whatever the machine could render. Now 16x covers 16x the timeline per
-        // second at a constant render load.
+        // Advance by real elapsed time, not by recorded-sample count.
+        // Recorded positions are captured at 5 Hz (~200 ms apart), so the old
+        // "one sample per 24 Hz tick" advanced 24 × 200 ms = 4.8 s of raid
+        // per second of playback at 1x. Keep the fixed ~24 Hz render cadence,
+        // but move the playhead by elapsedMs × playbackSpeed and snap the
+        // display to the latest recorded timestamp at or before it. Using
+        // measured elapsed time also makes playback self-correcting if a tick
+        // is dropped. The playhead stays fractional so sub-sample advances
+        // accumulate instead of being rounded away every tick.
+        if (playheadRef.current === null) {
+            playheadRef.current = Number(timeEndLimit) || 0
+        }
+        let lastTick = performance.now()
         const interval = setInterval(() => {
-            setTimeCurrentIndex((prevIndex) => {
-                // Check if we've reached the end of the sliderTimes
-                if (prevIndex >= sliderTimes.length - 1) {
-                    clearInterval(interval)
-                    setPlaying(false)
-                    return prevIndex
-                }
+            const now = performance.now()
+            const elapsedMs = now - lastTick
+            lastTick = now
+            if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return
 
-                const nextIndex = Math.min(prevIndex + playbackSpeed, sliderTimes.length - 1)
-                const frame = sliderTimes[nextIndex]
-                const startFrame = sliderTimes[Math.max(0, nextIndex - dropOffIndex)]
+            const lastTime = sliderTimes[sliderTimes.length - 1]
+            playheadRef.current = Math.min((playheadRef.current ?? 0) + elapsedMs * playbackSpeed, lastTime)
+            const targetTime = playheadRef.current
+            setDisplayTime(targetTime)
 
-                if (!preserveHistory && startFrame) {
-                    setTimeStartLimit(startFrame)
-                }
+            // findInsertIndex returns the first index with sliderTimes[i] >= target.
+            const candidate = findInsertIndex(targetTime, sliderTimes)
+            const nextIndex = candidate < sliderTimes.length && sliderTimes[candidate] === targetTime
+                ? candidate
+                : Math.max(0, candidate - 1)
 
-                if (preserveHistory) {
-                    setTimeStartLimit(sliderTimes[0])
-                }
+            if (preserveHistory) {
+                setTimeStartLimit(sliderTimes[0])
+            } else {
+                setTimeStartLimit(sliderTimes[Math.max(0, nextIndex - dropOffIndex)])
+            }
+            setTimeEndLimit(sliderTimes[nextIndex])
+            setTimeCurrentIndex(nextIndex)
 
-                setTimeEndLimit(frame)
-
-                return nextIndex
-            })
+            if (nextIndex >= sliderTimes.length - 1) {
+                clearInterval(interval)
+                setPlaying(false)
+            }
         }, 1000 / 24)
 
         return () => clearInterval(interval)
-    }, [playing, sliderTimes, playbackSpeed, timeCurrentIndex, preserveHistory])
-
+    }, [playing, sliderTimes, playbackSpeed, preserveHistory, dropOffIndex])
+    
     // Loose Loot: fetch data lazily when toggled on
     useEffect(() => {
         if (!showLooseLoot) return
@@ -1871,6 +1997,14 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
 
     const magazineDrops = useMagazineDrops(raidId, showLooseLoot)
     const droppedItems = useMemo(() => droppedLootAt(raidData.looting || [], magazineDrops, Number(timeEndLimit)), [raidData.looting, magazineDrops, timeEndLimit])
+    // droppedLootAt returns a fresh array on every call, so the loose-loot
+    // effect below would rebuild the whole layer group (and drop any open
+    // tooltip) on every playback tick. Key on the visible set's ids instead —
+    // it only changes when an item appears/disappears.
+    const droppedItemsSig = droppedItems.map((d: any) => d?.itemId || d?.id || '').join(',')
+    // Same treatment for the picked-up set: its identity changes every tick,
+    // but its contents only change when a pickup crosses the playhead.
+    const pickedUpItemIdsSig = [...pickedUpItemIds].sort().join(',')
 
     // Loose Loot: render / update markers on map (timeline-aware + container grouping)
     useEffect(() => {
@@ -1993,7 +2127,7 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
                 looseLootLayerRef.current = null
             }
         }
-    }, [MAP, mapIsReady, showLooseLoot, looseLootData, looseLootMinPrice, looseLootFilter, raidData?.looting, lootProgress, droppedItems, onFloor])
+    }, [MAP, mapIsReady, showLooseLoot, looseLootData, looseLootMinPrice, looseLootFilter, raidData?.looting, lootProgress, droppedItemsSig, pickedUpItemIdsSig, onFloor])
 
     // Bot Quests: always fetch data (panel visibility depends on data existing)
     useEffect(() => {
@@ -3386,35 +3520,7 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
                     >
                         <TransformComponent></TransformComponent>
                     </TransformWrapper>
-                    <div className="kill-stream">
-                        {events
-                            .filter((e) => onFloor(e.target) && findInsertIndex(e.time, sliderTimes) < timeCurrentIndex)
-                            .reverse()
-                            .slice(0, 4)
-                            .map((e, i) => (
-                                <div className="text-black" key={`${e.profileId}_${i}`}>
-                                    <span className="tooltiptext event">
-                                        [
-                                        <a
-                                            className="underline cursor-pointer"
-                                            onClick={() =>
-                                                highlight(
-                                                    [
-                                                        [e.target.z, e.target.x],
-                                                        [e.source.z, e.source.x],
-                                                    ],
-                                                    e.time
-                                                )
-                                            }
-                                        >
-                                            VIEW
-                                        </a>
-                                        ] {isGasDeath(e) ? <><strong>{e.killedNickname}</strong> died in a gas explosion</> : <>{(() => { const p = raidData.players.find(p => p.profileId === e.profileId); const idx = p ? raidData.players.indexOf(p) : 0; return p ? getLegendIcon(p, getPlayerColor(p, idx), pmcIndexMap[p.profileId]) : null })()}<strong>{e.profileNickname}</strong> killed {(() => { const p = raidData.players.find(p => p.profileId === e.killedId); const idx = p ? raidData.players.indexOf(p) : 0; return p ? getLegendIcon(p, getPlayerColor(p, idx), pmcIndexMap[p.profileId]) : null })()}<strong>{e.killedNickname}</strong> ({intl([e.weapon.replace('Name', 'ShortName')], intl_dir)} - {e.distance.toFixed(0)}m, {e.bodyPart})</>}
-                                    </span>
-                                </div>
-                            ))}
-                    </div>
-                    <div id="view-switcher" className='border border-eft bg-black'>
+                                        <div id="view-switcher" className='border border-eft bg-black'>
                         <button className={`positional border border-eft ${heatmapEnabled ? 'opacity-50' : ''}`} onClick={() => setHeatmapEnabled(false)}>
                             
                         </button>
@@ -4066,6 +4172,47 @@ export default function MapComponent({ raidData, raidId, positions, intl_dir }) 
                     </div>
                 </aside>
                 <div className="dev__time_sliders p-3 border border-eft mt-4 timeline">
+                    {killFeedVisible ? (
+                <div className={`kill-stream${killFeedBackground ? '' : ' no-bg'}`}>
+                    <div className="kill-stream-controls">
+                        <button type="button" title="Toggle kill feed background" aria-pressed={killFeedBackground}
+                            onClick={() => setKillFeedBackground(!killFeedBackground)}>
+                            {killFeedBackground ? '▣' : '▢'} BG
+                        </button>
+                        <button type="button" title="Hide kill feed" onClick={() => setKillFeedVisible(false)}>✕</button>
+                    </div>
+                    {events
+                        .filter((e) => onFloor(e.target) && findInsertIndex(e.time, sliderTimes) < timeCurrentIndex)
+                        .reverse()
+                        .slice(0, 4)
+                        .map((e, i) => (
+                            <div className="text-black" key={`${e.profileId}_${i}`}>
+                                <span className="tooltiptext event">
+                                    [
+                                    <a
+                                        className="underline cursor-pointer"
+                                        onClick={() =>
+                                            highlight(
+                                                [
+                                                    [e.target.z, e.target.x],
+                                                    [e.source.z, e.source.x],
+                                                ],
+                                                e.time
+                                            )
+                                        }
+                                    >
+                                        VIEW
+                                    </a>
+                                    ] {isGasDeath(e) ? <><strong>{e.killedNickname}</strong> died in a gas explosion</> : <>{(() => { const p = raidData.players.find(p => p.profileId === e.profileId); const idx = p ? raidData.players.indexOf(p) : 0; return p ? getLegendIcon(p, getPlayerColor(p, idx), pmcIndexMap[p.profileId]) : null })()}<strong>{e.profileNickname}</strong> killed {(() => { const p = raidData.players.find(p => p.profileId === e.killedId); const idx = p ? raidData.players.indexOf(p) : 0; return p ? getLegendIcon(p, getPlayerColor(p, idx), pmcIndexMap[p.profileId]) : null })()}<strong>{e.killedNickname}</strong> ({intl([e.weapon.replace('Name', 'ShortName')], intl_dir)} - {e.distance.toFixed(0)}m, {e.bodyPart})</>}
+                                </span>
+                            </div>
+                        ))}
+                </div>
+                ) : (
+                <button type="button" className="kill-stream-show" title="Show kill feed"
+                    onClick={() => setKillFeedVisible(true)}>▣ Kill feed</button>
+                )}
+            
                     <PlayerSlider
                         events={hideEvents ? [] : events}
                         sliderTimes={sliderTimes}

@@ -17,6 +17,7 @@ public class RaidReviewConfig
     public bool EnableDebugLogs { get; set; } = false;
     public int SessionManagerRaidTimeout { get; set; } = 5;
     public int SessionManagerPlayerTimeout { get; set; } = 240;
+    public bool EnableInterpolation { get; set; } = true;
 
     private static RaidReviewConfig? _instance;
 
@@ -64,6 +65,7 @@ public class RaidReviewConfig
                 if (root.TryGetProperty("enableDebugLogs", out v)) cfg.EnableDebugLogs = v.GetBoolean();
                 if (root.TryGetProperty("session_manager__raid_timeout", out v)) cfg.SessionManagerRaidTimeout = v.GetInt32();
                 if (root.TryGetProperty("session_manager__player_timeout", out v)) cfg.SessionManagerPlayerTimeout = v.GetInt32();
+                if (root.TryGetProperty("enableInterpolation", out v)) cfg.EnableInterpolation = v.GetBoolean();
                 _instance = cfg;
                 return cfg;
             }

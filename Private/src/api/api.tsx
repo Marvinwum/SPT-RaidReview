@@ -24,6 +24,17 @@ const api = {
         }
     },
 
+    getSettings: async function() : Promise<{ enableInterpolation: boolean }> {
+        try {
+            const response = await fetch(hostname + `/api/settings`);
+            const data = await response.json();
+            return { enableInterpolation: data?.enableInterpolation !== false };
+        }
+        catch (error) {
+            return { enableInterpolation: true };
+        }
+    },
+
     getRaids: async function(profileIds: string[] = []) : Promise<TrackingCoreDataRaids[]> {
         let raids = [] as TrackingCoreDataRaids[];
         try {
