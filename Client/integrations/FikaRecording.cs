@@ -15,7 +15,18 @@ namespace RAID_REVIEW
         private static Type fikaPlayerType;
         private static PropertyInfo downed;
         private static PropertyInfo networkInstance, coopHandler, players, extractedPlayers;
+        private static PropertyInfo isServer;
         private static bool warned;
+
+        // True only when this client is the raid host. In solo SPT (no Fika)
+        // or when the Fika type can't be found, default to true so recording
+        // behaves exactly as before.
+        internal static bool IsHost()
+        {
+            if (isServer == null) return true;
+            try { return isServer.GetValue(null) is true; }
+            catch { return true; }
+        }
 
         internal static bool HandlesLoot(Player player) => observedType?.IsInstanceOfType(player) == true;
 
@@ -25,6 +36,8 @@ namespace RAID_REVIEW
         internal static void Initialize(Assembly fika)
         {
             if (fika == null) return;
+            try { isServer = fika.GetType("Fika.Core.Main.Utils.FikaBackendUtils", true)?.GetProperty("IsServer"); }
+            catch { isServer = null; }
             var harmony = new Harmony("ekky.raidreview.fika-recording");
             try
             {

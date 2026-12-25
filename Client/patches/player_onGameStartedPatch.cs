@@ -25,6 +25,14 @@ namespace RAID_REVIEW
             try
             {
                 if (__instance.LocationId == "hideout" || RAID_REVIEW.inRaid || !RAID_REVIEW.EnableRecording.Value) return;
+                // Guests in a Fika co-op raid record the same raid the host
+                // already records, but with bots seen as non-AI players and
+                // no ShotDelegate ballistics. Skip them entirely.
+                if (RAID_REVIEW.HostOnlyRecording.Value && !FikaRecording.IsHost())
+                {
+                    Logger.LogInfo("RAID_REVIEW :::: INFO :::: Fika guest — skipping recording (host only).");
+                    return;
+                }
                 if (!Telemetry.BeginRaid())
                 {
                     Logger.LogWarning("Raid Review recording could not start: sender unavailable. Check the connection and restart before the next raid.");

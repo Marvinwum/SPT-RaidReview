@@ -65,6 +65,7 @@ namespace RAID_REVIEW
         public static ConfigEntry<string> ServerWsPort;
         public static ConfigEntry<string> ServerHttpPort;
         public static ConfigEntry<bool> EnableRecording;
+        public static ConfigEntry<bool> HostOnlyRecording;
         public static ConfigEntry<bool> ServerTLS;
         public static ConfigEntry<int> WsKeepAliveInterval;
         public static ConfigEntry<bool> AutoReconnect;
@@ -741,6 +742,7 @@ namespace RAID_REVIEW
             ServerHttpPort = Config.Bind<string>("Server", "3. Server HTTP Port", "7829", "Listen port of the raid review http server.");
             ServerTLS = Config.Bind<bool>("Server", "4. TLS", false, "Enable if you are using an SSL Certificate infront of your http server.");
             EnableRecording = Config.Bind<bool>("Server", "5. Enable Recording", true, "Stops collection immediately when disabled; the current recording is finalized at the next capture tick. Enabling takes effect next raid.");
+            HostOnlyRecording = Config.Bind<bool>("Server", "5b. Host Only Recording", true, "In Fika co-op raids, only the host records. Guests see bots as non-AI players, so their recording would duplicate the host's with all NPCs tagged PLAYER and no ballistics. No effect in solo SPT.");
             WsKeepAliveInterval = Config.Bind<int>("Server", "6. WebSocket Keepalive", 0, "Seconds between keepalive pings. Set to e.g. 30 if you connect through a proxy such as Cloudflare that closes idle connections. 0 disables. Requires restart.");
             AutoReconnect = Config.Bind<bool>("Server", "7. Auto Reconnect", true, "Reconnect to the Raid Review server between raids when the connection was lost, e.g. after a server restart. Without it, nothing is recorded until the game is restarted.");
 
